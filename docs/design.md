@@ -1,6 +1,3 @@
-<!-- SPDX-License-Identifier: LGPL-3.0-only -->
-<!-- SPDX-FileCopyrightText: Copyright (C) 2026 mplx <mplx@jennifer-lang.dev> -->
-
 # Design
 
 ## Scope
@@ -27,9 +24,9 @@ It deliberately leaves out:
 ## Decisions
 
 - **A deck, not a bundled module.** A client for one family of agents belongs
-  in the deck ecosystem. The deck is one of the bundled modules that
-  `jennifer` moves out (M30.1 in its milestones, formerly M28.32) and keeps
-  the module's surface, so migrating changes only the import.
+  in the deck ecosystem. It replaces the bundled `statsd` module, removed in
+  0.28.0, and keeps the module's surface, so migrating changes only the
+  import.
 - **A `Client` holds an open socket.** `clientWith` binds a sending UDP
   socket once; every verb reuses it, and copies of the `Client` share it.
   `close` releases it.
@@ -40,7 +37,8 @@ It deliberately leaves out:
 - **Gauges are always absolute.** StatsD reads a leading sign on a gauge as a
   change, so a negative value is sent as `name:0|g` then `name:-5|g`, both in
   one datagram so they cannot arrive apart, out of order or with another
-  sender's update between. A float gauge of zero (including `-0.0`) is sent
+  sender's update between; a `Batch` holds the pair as one entry, so `flush`
+  does not split it. A float gauge of zero (including `-0.0`) is sent
   as `0`.
 - **Strict lines.** A metric name or prefix is letters, digits, `_`, `-` and
   `.`-separated segments, none empty; a value holds no control character,
@@ -64,14 +62,13 @@ It deliberately leaves out:
 
 The deck's own checks throw an `Error` of kind `"statsd"`: a bad name,
 prefix, value, tag or rate, an address without a port from 1 to 65535, and
-a host name that resolves to no address. These are caller input, not a
+a host that resolves to no address. These are caller input, not a
 server's answer, so there is no error struct (as recorded for the
 `@jennifer` decks in M28.57: statsd never hears back).
 
 A host name that cannot be resolved is `net`'s `net.NetError` (kind `"net"`,
 `op` `"lookup"`, `reason` `"dns"`), passed on as it is so its fields stay
-readable; on interpreters without transport error kinds (M28.65) the lookup
-failure is wrapped as a `"statsd"` error. Sends never report a missing
+readable. Sends never report a missing
 agent; a local socket failure comes from `net` unchanged.
 
 ## Security and limits
@@ -92,8 +89,8 @@ datagram, including the gauge pairs, host-name resolution to IPv4, the IPv6
 form and the splitting of a large batch at the packet cap. A host name that
 does not resolve (under `.invalid`) is shown to arrive as a `net.NetError`.
 
-The module's rate, tag, float and batch work (M23.7) was validated against
-an independent reference parser when it was added. `examples/push.j` sends
+The rate, tag, float and batch support (M23.7) was validated against an
+independent reference parser. `examples/push.j` sends
 to an agent named on its command line (default `127.0.0.1:8125`) and
 succeeds whether or not one listens, so CI runs it offline.
 
@@ -106,8 +103,9 @@ succeeds whether or not one listens, so CI runs it offline.
 
 ## Dependencies on the interpreter
 
-- The floor is `>=0.27.0`, for the UTF-8 codecs of `encoding.encode` /
-  `decode`; the bundled module is deprecated from 0.26.0.
+- The floor is `>=0.29.0`, for the declared return types of the exported
+  functions (`func f(...) as T`) and the UTF-8 codecs of `encoding.encode` /
+  `decode`.
 - The `net` capability (UDP sockets, `net.lookup`), so the deck runs on the
   default `jennifer` binary only (`pragma-jennifer-capability: net`).
 - A failed lookup as `net.NetError` needs transport error kinds (M28.65).
