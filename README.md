@@ -9,15 +9,14 @@ StatsD™ agent (StatsD, Datadog™'s DogStatsD™, Telegraf™) over UDP: count
 gauges, timings and sets, with sample rates, DogStatsD tags and batching.
 Fire-and-forget: a metric is one datagram and never blocks the program.
 
-It was Jennifer's bundled `statsd.j` module until 0.27; the surface is the same,
-so moving over changes only the import:
+This deck is part of [Deckyard](https://github.com/deckyard), community decks for [Jennifer](https://jennifer-lang.dev/).
+
+It replaces Jennifer's bundled `statsd.j` module, removed in 0.28.0; the
+surface is the same, so moving over changes only the import:
 
 ```jennifer
 import "@deckyard/statsd/" as statsd;   # was: import "statsd.j" as statsd;
 ```
-
-Up to 0.4.0 this deck was `@jennifer/statsd`. To switch, change the `[decks]`
-entry to `"@deckyard/statsd" = "^0.5.0"` and the imports to `"@deckyard/statsd/"`.
 
 **[Documentation](https://deckyard.github.io/deck-statsd/)**
 
@@ -43,7 +42,7 @@ statsd.close($c);
 
 ## Requirements
 
-Jennifer 0.27.0 or newer, the default `jennifer` binary (`net`), not
+Jennifer 0.29.0 or newer, the default `jennifer` binary (`net`), not
 `jennifer-tiny`.
 
 ## Development
