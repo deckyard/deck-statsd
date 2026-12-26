@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 # SPDX-FileCopyrightText: Copyright (C) 2026 mplx <mplx@jennifer-lang.dev>
-# pragma-jennifer-version: >=0.27.0
+# pragma-jennifer-version: >=0.29.0
 # pragma-jennifer-capability: net
 
 /**
@@ -37,6 +37,7 @@
  */
 use net;
 use convert;
+use decimal;
 use strings;
 use regex;
 use encoding;
@@ -89,10 +90,11 @@ func checkRate(rate as float) {
 
 # rateSuffix renders the StatsD "|@<rate>" sample-rate suffix. A rate of 1.0 (or
 # any value >= 1) samples everything and emits no suffix. The rate is formatted
-# compactly (convert.toString gives "0.1", not "0.100000").
+# compactly ("0.1", not "0.100000") and without an exponent: Etsy StatsD reads
+# only digits and dots, so "1e-05" would be a rate of 1.
 func rateSuffix(rate as float) {
     if ($rate < 1.0) {
-        return "|@{$rate}";
+        return "|@" + convert.toString(decimal.from($rate));
     }
     return "";
 }
@@ -134,7 +136,8 @@ func checkName(name as string) {
     if (not regex.matches('^[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)*$', $name)) {
         throw Error{
             kind: "statsd",
-            message: "statsd: metric name is empty, has an empty segment, or an illegal character (allowed: letters, digits, and . _ -)"
+            message: "statsd: metric name is empty, has an empty segment, or an illegal " +
+                "character (allowed: letters, digits, and . _ -)"
         };
     }
     return;
@@ -146,8 +149,18 @@ func checkValue(value as string) {
     if ($value == "" or regex.matches('[\x00-\x1F\x7F:|]', $value)) {
         throw Error{
             kind: "statsd",
-            message: "statsd: metric value must not be empty or contain ':', '|', or a control character"
+            message: "statsd: metric value must not be empty or contain ':', '|', or a control " +
+                "character"
         };
+    }
+    return;
+}
+
+# checkTiming refuses a negative duration: agents drop the line or count it
+# into the percentiles.
+func checkTiming(ms as int) {
+    if ($ms < 0) {
+        throw Error{kind: "statsd", message: "statsd: a timing must not be negative"};
     }
     return;
 }
@@ -174,7 +187,8 @@ func checkTagField(field as string, isKey as bool) {
     if (regex.matches($illegal, $field)) {
         throw Error{
             kind: "statsd",
-            message: "statsd: tag key/value must not contain a control character, '|', ',', or (in a key) ':'"
+            message: "statsd: tag key/value must not contain a control character, '|', ',', or " +
+                "(in a key) ':'"
         };
     }
     return;
@@ -283,8 +297,9 @@ func packets(lines as list of string) {
     return $out;
 }
 
-# agentAddress checks a "host:port" agent address and resolves a host name to
-# an IP address once, so a send never waits for DNS. An IPv4 address is
+# agentAddress checks a "host:port" agent address and resolves the host to an
+# IP address once, so a send never waits for DNS. A literal address comes back
+# as it is; one that is malformed fails here, not at every send. An IPv4 address is
 # preferred, as Go's resolver does for UDP (an agent often listens on IPv4
 # only); an IPv6 address is bracketed.
 func agentAddress(address as string) {
@@ -305,31 +320,28 @@ func agentAddress(address as string) {
             message: "statsd: agent address must be host:port with a port from 1 to 65535"
         };
     }
-    def ip as string init $host;
-    if (not regex.matches('^[0-9.]+$', $host) and not strings.contains($host, ":")) {
-        def found as list of string init [];
-        try {
-            $found = net.lookup($host);
-        } catch (e) {
-            # a failed lookup is net's NetError (kind "net", op "lookup"),
-            # passed on as it is, so its reason stays readable
-            if ($e.kind == "net") {
-                throw $e;
-            }
-            throw Error{
-                kind: "statsd",
-                message: "statsd: cannot resolve the agent host: " + $e.message
-            };
+    def found as list of string init [];
+    try {
+        $found = net.lookup($host);
+    } catch (e) {
+        # a failed lookup is net's NetError (kind "net", op "lookup"),
+        # passed on as it is, so its reason stays readable
+        if ($e.kind == "net") {
+            throw $e;
         }
-        if (len($found) == 0) {
-            throw Error{kind: "statsd", message: "statsd: the agent host resolves to no address"};
-        }
-        $ip = $found[0];
-        for (def a in $found) {
-            if (not strings.contains($a, ":")) {
-                $ip = $a;
-                break;
-            }
+        throw Error{
+            kind: "statsd",
+            message: "statsd: cannot resolve the agent host: " + $e.message
+        };
+    }
+    if (len($found) == 0) {
+        throw Error{kind: "statsd", message: "statsd: the agent host resolves to no address"};
+    }
+    def ip as string init $found[0];
+    for (def a in $found) {
+        if (not strings.contains($a, ":")) {
+            $ip = $a;
+            break;
         }
     }
     if (strings.contains($ip, ":")) {
@@ -352,7 +364,7 @@ func emit(c as Client, name as string, value as string, kind as string) {
  * @param host {string} the agent host (e.g. "127.0.0.1")
  * @return {Client} a ready-to-use client
  */
-export func client(host as string) {
+export func client(host as string) as Client {
     if (strings.contains($host, ":") and not strings.startsWith($host, "[")) {
         return clientWith("[{$host}]:{DEFAULT_PORT}", "");
     }
@@ -368,10 +380,12 @@ export func client(host as string) {
  * @param address {string} the agent "host:port"
  * @param prefix {string} a metric-name namespace ("" for none)
  * @return {Client} a ready-to-use client
- * @throws {Error} kind "statsd" on an address without a port from 1 to 65535, a host that resolves to no address, or an invalid prefix
- * @throws {net.NetError} kind "net" (op "lookup") when the host name cannot be resolved
+ * @throws {Error} kind "statsd" on an address without a port from 1 to 65535, a host that resolves
+ *   to no address, or an invalid prefix
+ * @throws {net.NetError} kind "net" (op "lookup") when the host cannot be resolved or is a
+ *   malformed IP address
  */
-export func clientWith(address as string, prefix as string) {
+export func clientWith(address as string, prefix as string) as Client {
     if ($prefix != "") {
         checkName($prefix);
     }
@@ -388,7 +402,7 @@ export func clientWith(address as string, prefix as string) {
  * @param name {string} the metric name
  * @param value {int} the counter delta
  */
-export func count(c as Client, name as string, value as int) {
+export func count(c as Client, name as string, value as int) as null {
     emit($c, $name, convert.toString($value), "c");
 }
 
@@ -397,7 +411,7 @@ export func count(c as Client, name as string, value as int) {
  * @param c {Client} the client
  * @param name {string} the metric name
  */
-export func increment(c as Client, name as string) {
+export func increment(c as Client, name as string) as null {
     emit($c, $name, "1", "c");
 }
 
@@ -406,7 +420,7 @@ export func increment(c as Client, name as string) {
  * @param c {Client} the client
  * @param name {string} the metric name
  */
-export func decrement(c as Client, name as string) {
+export func decrement(c as Client, name as string) as null {
     emit($c, $name, "-1", "c");
 }
 
@@ -418,7 +432,7 @@ export func decrement(c as Client, name as string) {
  * @param name {string} the metric name
  * @param value {int} the gauge value
  */
-export func gauge(c as Client, name as string, value as int) {
+export func gauge(c as Client, name as string, value as int) as null {
     sendLines($c, gaugeLines($c.prefix, $name, convert.toString($value), {}));
 }
 
@@ -426,9 +440,10 @@ export func gauge(c as Client, name as string, value as int) {
  * Record a timing in milliseconds. Sends "name:ms|ms".
  * @param c {Client} the client
  * @param name {string} the metric name
- * @param ms {int} the duration in milliseconds
+ * @param ms {int} the duration in milliseconds, not negative
  */
-export func timing(c as Client, name as string, ms as int) {
+export func timing(c as Client, name as string, ms as int) as null {
+    checkTiming($ms);
     emit($c, $name, convert.toString($ms), "ms");
 }
 
@@ -439,7 +454,7 @@ export func timing(c as Client, name as string, ms as int) {
  * @param name {string} the metric name
  * @param value {string} the set member
  */
-export func set(c as Client, name as string, value as string) {
+export func set(c as Client, name as string, value as string) as null {
     emit($c, $name, $value, "s");
 }
 
@@ -456,7 +471,7 @@ export func set(c as Client, name as string, value as string) {
  * @param value {int} the counter delta
  * @param rate {float} the sample rate in (0, 1]; >= 1 sends no suffix
  */
-export func countRate(c as Client, name as string, value as int, rate as float) {
+export func countRate(c as Client, name as string, value as int, rate as float) as null {
     emitFull($c, $name, convert.toString($value), "c", $rate, {});
 }
 
@@ -465,10 +480,11 @@ export func countRate(c as Client, name as string, value as int, rate as float) 
  * (the "|@rate" suffix is omitted when `rate` >= 1).
  * @param c {Client} the client
  * @param name {string} the metric name
- * @param ms {int} the duration in milliseconds
+ * @param ms {int} the duration in milliseconds, not negative
  * @param rate {float} the sample rate in (0, 1]; >= 1 sends no suffix
  */
-export func timingRate(c as Client, name as string, ms as int, rate as float) {
+export func timingRate(c as Client, name as string, ms as int, rate as float) as null {
+    checkTiming($ms);
     emitFull($c, $name, convert.toString($ms), "ms", $rate, {});
 }
 
@@ -486,7 +502,7 @@ export func countTagged(
     c as Client,
     name as string,
     value as int,
-    tags as map of string to string) {
+    tags as map of string to string) as null {
     emitFull($c, $name, convert.toString($value), "c", 1.0, $tags);
 }
 
@@ -496,7 +512,7 @@ export func countTagged(
  * @param name {string} the metric name
  * @param tags {map of string to string} tags rendered as "|#k:v,..." (insertion order)
  */
-export func incrementTagged(c as Client, name as string, tags as map of string to string) {
+export func incrementTagged(c as Client, name as string, tags as map of string to string) as null {
     emitFull($c, $name, "1", "c", 1.0, $tags);
 }
 
@@ -506,7 +522,7 @@ export func incrementTagged(c as Client, name as string, tags as map of string t
  * @param name {string} the metric name
  * @param tags {map of string to string} tags rendered as "|#k:v,..." (insertion order)
  */
-export func decrementTagged(c as Client, name as string, tags as map of string to string) {
+export func decrementTagged(c as Client, name as string, tags as map of string to string) as null {
     emitFull($c, $name, "-1", "c", 1.0, $tags);
 }
 
@@ -523,7 +539,7 @@ export func gaugeTagged(
     c as Client,
     name as string,
     value as int,
-    tags as map of string to string) {
+    tags as map of string to string) as null {
     sendLines($c, gaugeLines($c.prefix, $name, convert.toString($value), $tags));
 }
 
@@ -532,10 +548,15 @@ export func gaugeTagged(
  * "name:ms|ms|#k:v,...".
  * @param c {Client} the client
  * @param name {string} the metric name
- * @param ms {int} the duration in milliseconds
+ * @param ms {int} the duration in milliseconds, not negative
  * @param tags {map of string to string} tags rendered as "|#k:v,..." (insertion order)
  */
-export func timingTagged(c as Client, name as string, ms as int, tags as map of string to string) {
+export func timingTagged(
+    c as Client,
+    name as string,
+    ms as int,
+    tags as map of string to string) as null {
+    checkTiming($ms);
     emitFull($c, $name, convert.toString($ms), "ms", 1.0, $tags);
 }
 
@@ -551,7 +572,7 @@ export func setTagged(
     c as Client,
     name as string,
     value as string,
-    tags as map of string to string) {
+    tags as map of string to string) as null {
     emitFull($c, $name, $value, "s", 1.0, $tags);
 }
 
@@ -564,7 +585,7 @@ export func setTagged(
  * @param name {string} the metric name
  * @param value {float} the counter delta
  */
-export func countFloat(c as Client, name as string, value as float) {
+export func countFloat(c as Client, name as string, value as float) as null {
     emitFull($c, $name, convert.toString($value), "c", 1.0, {});
 }
 
@@ -576,7 +597,7 @@ export func countFloat(c as Client, name as string, value as float) {
  * @param name {string} the metric name
  * @param value {float} the gauge value
  */
-export func gaugeFloat(c as Client, name as string, value as float) {
+export func gaugeFloat(c as Client, name as string, value as float) as null {
     sendLines($c, gaugeLines($c.prefix, $name, floatGauge($value), {}));
 }
 
@@ -589,7 +610,8 @@ export func gaugeFloat(c as Client, name as string, value as float) {
  * unchanged. `flush` sends the whole packet through a client. The prefix is
  * captured from the client at `batch` time and applied to every line.
  * @field prefix {string} the metric-name namespace copied from the client
- * @field lines {list of string} the accumulated wire lines
+ * @field lines {list of string} the accumulated wire lines; the two of a negative gauge are one
+ *   entry, so `flush` never splits them
  */
 export def struct Batch {
     prefix as string,
@@ -601,7 +623,7 @@ export def struct Batch {
  * @param c {Client} the client whose prefix the batched lines inherit
  * @return {Batch} an empty accumulator
  */
-export func batch(c as Client) {
+export func batch(c as Client) as Batch {
     return Batch{prefix: $c.prefix, lines: []};
 }
 
@@ -622,7 +644,7 @@ func addLine(b as Batch, name as string, value as string, kind as string) {
  * @param value {int} the counter delta
  * @return {Batch} a new accumulator with "name:value|c" appended
  */
-export func addCount(b as Batch, name as string, value as int) {
+export func addCount(b as Batch, name as string, value as int) as Batch {
     return addLine($b, $name, convert.toString($value), "c");
 }
 
@@ -632,7 +654,7 @@ export func addCount(b as Batch, name as string, value as int) {
  * @param name {string} the metric name
  * @return {Batch} a new accumulator with "name:1|c" appended
  */
-export func addIncrement(b as Batch, name as string) {
+export func addIncrement(b as Batch, name as string) as Batch {
     return addLine($b, $name, "1", "c");
 }
 
@@ -642,34 +664,33 @@ export func addIncrement(b as Batch, name as string) {
  * @param name {string} the metric name
  * @return {Batch} a new accumulator with "name:-1|c" appended
  */
-export func addDecrement(b as Batch, name as string) {
+export func addDecrement(b as Batch, name as string) as Batch {
     return addLine($b, $name, "-1", "c");
 }
 
 /**
  * Append an absolute gauge to the batch. A negative value appends a
- * 0-then-decrement pair (see `gauge`). Returns a new `Batch`.
+ * 0-then-decrement pair (see `gauge`), which `flush` keeps in one datagram.
+ * Returns a new `Batch`.
  * @param b {Batch} the accumulator
  * @param name {string} the metric name
  * @param value {int} the gauge value
  * @return {Batch} a new accumulator with "name:value|g" appended
  */
-export func addGauge(b as Batch, name as string, value as int) {
-    if ($value < 0) {
-        def mid as Batch init addLine($b, $name, "0", "g");
-        return addLine($mid, $name, convert.toString($value), "g");
-    }
-    return addLine($b, $name, convert.toString($value), "g");
+export func addGauge(b as Batch, name as string, value as int) as Batch {
+    $b.lines[] = strings.join(gaugeLines($b.prefix, $name, convert.toString($value), {}), "\n");
+    return $b;
 }
 
 /**
  * Append a timing (milliseconds) to the batch. Returns a new `Batch`.
  * @param b {Batch} the accumulator
  * @param name {string} the metric name
- * @param ms {int} the duration in milliseconds
+ * @param ms {int} the duration in milliseconds, not negative
  * @return {Batch} a new accumulator with "name:ms|ms" appended
  */
-export func addTiming(b as Batch, name as string, ms as int) {
+export func addTiming(b as Batch, name as string, ms as int) as Batch {
+    checkTiming($ms);
     return addLine($b, $name, convert.toString($ms), "ms");
 }
 
@@ -680,7 +701,7 @@ export func addTiming(b as Batch, name as string, ms as int) {
  * @param value {string} the set member
  * @return {Batch} a new accumulator with "name:value|s" appended
  */
-export func addSet(b as Batch, name as string, value as string) {
+export func addSet(b as Batch, name as string, value as string) as Batch {
     return addLine($b, $name, $value, "s");
 }
 
@@ -692,7 +713,7 @@ export func addSet(b as Batch, name as string, value as string) {
  * @param c {Client} the client
  * @param b {Batch} the accumulator to flush
  */
-export func flush(c as Client, b as Batch) {
+export func flush(c as Client, b as Batch) as null {
     if (len($b.lines) == 0) {
         return;
     }
@@ -705,6 +726,6 @@ export func flush(c as Client, b as Batch) {
  * Close the client's sending socket.
  * @param c {Client} the client
  */
-export func close(c as Client) {
+export func close(c as Client) as null {
     net.close($c.socket);
 }

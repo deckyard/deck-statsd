@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 # SPDX-FileCopyrightText: Copyright (C) 2026 mplx <mplx@jennifer-lang.dev>
-# pragma-jennifer-version: >=0.27.0
+# pragma-jennifer-version: >=0.29.0
 #
 # statsd_test.j - white-box tests for statsd.j. Run with:
 #
@@ -227,7 +227,7 @@ func testEmitsOnTheWire() {
     net.close($sock);
 }
 
-# --- the review's fixes ------------------------------------------------------
+# --- line checks, lookups and batch splitting -------------------------------
 
 # Every datagram that arrives within `waitMs`, as text.
 func datagrams(sock as net.UDPSocket, waitMs as int) {
@@ -269,6 +269,28 @@ func zeroRate() {
 
 func negativeRate() {
     timingRate(clientWith("127.0.0.1:8125", ""), "x", 1, -0.5);
+}
+
+# Every timing verb refuses a negative duration.
+func testANegativeTimingIsRefused() {
+    def c as Client init clientWith("127.0.0.1:8125", "");
+    def refused as int init 0;
+    for (def verb in 0..4) {
+        try {
+            match ($verb) {
+                when 0 { timing($c, "t", -1); }
+                when 1 { timingRate($c, "t", -1, 0.5); }
+                when 2 { timingTagged($c, "t", -1, {"k": "v"}); }
+                else { addTiming(batch($c), "t", -1); }
+            }
+        } catch (e) {
+            testing.assertEqual($e.kind, "statsd");
+            $refused = $refused + 1;
+        }
+    }
+    testing.assertEqual($refused, 4);
+    testing.assertEqual(addTiming(batch($c), "t", 0).lines, ["t:0|ms"]);
+    close($c);
 }
 
 func emptyName() {
@@ -364,4 +386,35 @@ func testFlushSplitsLargeBatches() {
     testing.assertEqual(strings.split($got[0], "\n")[0], "app.requests.handler0:0|c");
     close($c);
     net.close($sock);
+}
+
+# A negative gauge in a batch stays one datagram wherever the split falls.
+func testFlushKeepsANegativeGaugeTogether() {
+    def sock as net.UDPSocket init net.listenUDP("127.0.0.1:0");
+    def c as Client init clientWith(net.address($sock), "");
+    for (def pad in 1414..1432) {
+        def b as Batch init addSet(batch($c), "s", strings.replicate("x", $pad - 4));
+        $b = addGauge($b, "g", -5);
+        flush($c, $b);
+        def got as string init strings.join(datagrams($sock, 50), "#");
+        testing.assertTrue(strings.endsWith($got, "g:0|g\ng:-5|g"));
+    }
+    close($c);
+    net.close($sock);
+}
+
+func testASmallRateHasNoExponent() {
+    testing.assertEqual(rateSuffix(0.00001), "|@0.00001");
+    testing.assertEqual(rateSuffix(0.1), "|@0.1");
+}
+
+func testAMalformedIpAddressFailsAtOnce() {
+    for (def bad in ["999.1.1.1:8125", "http://127.0.0.1:8125"]) {
+        try {
+            clientWith($bad, "");
+            throw Error{kind: "missed", message: $bad};
+        } catch (e) {
+            testing.assertEqual($e.kind, "net");
+        }
+    }
 }
